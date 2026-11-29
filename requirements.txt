@@ -1,0 +1,13 @@
+# Host requirement for TFLite conversion:
+# `litert-converter==0.5.*` ONLY publishes wheels for Linux x86_64 and macOS arm64.
+litert-torch==0.10.0; (platform_system == "Linux" and platform_machine == "x86_64") or (platform_system == "Darwin" and platform_machine == "arm64")
+litert-converter==0.5.*; (platform_system == "Linux" and platform_machine == "x86_64") or (platform_system == "Darwin" and platform_machine == "arm64")
+ai-edge-quantizer==0.10.0
+litert-lm-builder==0.20.0
+litert-lm==0.20.0; platform_machine != "ARM64" or platform_system != "Windows"
+
+torch>=2.4.0,<2.15.0
+transformers>=4.55.0
+safetensors>=0.4.5
+huggingface_hub>=0.26.0
+sentencepiece>=0.2.0

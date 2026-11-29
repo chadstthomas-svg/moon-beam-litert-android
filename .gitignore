@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+out_moonbeam_litert/
+*.litertlm
+*.tflite
+.DS_Store
