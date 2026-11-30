@@ -454,13 +454,66 @@ engine.close()
 """
 
 
+def _normalize_jinja_for_litert_lm(tmpl: str) -> str:
+  """Normalize Bailing V3 Jinja template so litert_lm list-typed content blocks work."""
+  if "_sys0" in tmpl or "message.content is sequence" in tmpl:
+    return tmpl
+  s = tmpl.replace("messages[0].content", "_sys0")
+  s = s.replace("messages[0].role == 'system'", "(messages and messages[0].role == 'system')")
+  sys_block = (
+      "{%- if messages and messages[0].role == 'system' -%}\n"
+      "    {%- if messages[0].content is string -%}\n"
+      "        {%- set _sys0 = messages[0].content -%}\n"
+      "    {%- else -%}\n"
+      "        {%- set _sys_ns = namespace(t='') -%}\n"
+      "        {%- for _p in messages[0].content -%}\n"
+      "            {%- if _p.text is defined -%}{%- set _sys_ns.t = _sys_ns.t + _p.text -%}"
+      "{%- elif _p is string -%}{%- set _sys_ns.t = _sys_ns.t + _p -%}{%- endif -%}\n"
+      "        {%- endfor -%}\n"
+      "        {%- set _sys0 = _sys_ns.t -%}\n"
+      "    {%- endif -%}\n"
+      "{%- else -%}\n"
+      "    {%- set _sys0 = '' -%}\n"
+      "{%- endif -%}"
+  )
+  s = s.replace(
+      "{#- ==================== system message ==================== -#}\n",
+      "{#- ==================== system message ==================== -#}\n" + sys_block + "\n",
+      1,
+  )
+  old_content = (
+      "    {%- if message.content is string %}\n"
+      "        {%- set content = message.content %}\n"
+      "    {%- else %}\n"
+      "        {%- set content = '' %}\n"
+      "    {%- endif %}"
+  )
+  new_content = (
+      "    {%- if message.content is string %}\n"
+      "        {%- set content = message.content %}\n"
+      "    {%- elif message.content is sequence %}\n"
+      "        {%- set _c_ns = namespace(t='') %}\n"
+      "        {%- for _p in message.content %}\n"
+      "            {%- if _p.text is defined %}{%- set _c_ns.t = _c_ns.t + _p.text %}"
+      "{%- elif _p is string %}{%- set _c_ns.t = _c_ns.t + _p %}{%- endif %}\n"
+      "        {%- endfor %}\n"
+      "        {%- set content = _c_ns.t %}\n"
+      "    {%- else %}\n"
+      "        {%- set content = '' %}\n"
+      "    {%- endif %}"
+  )
+  s = s.replace(old_content, new_content, 1)
+  s = s.replace("'<role>HUMAN</role>' + message.content + '<|role_end|>'", "'<role>HUMAN</role>' + content + '<|role_end|>'")
+  s = s.replace("'<role>SYSTEM</role>' + message.content + '<|role_end|>'", "'<role>SYSTEM</role>' + content + '<|role_end|>'")
+  return s
+
+
 def _run_smoke_test(litertlm_path: str) -> None:
   try:
     from litert_lm_builder import litertlm_peek
 
     print("=== litertlm_peek summary ===")
-    with open(litertlm_path, "rb") as f:
-      litertlm_peek.peek_litertlm_file(f)
+    litertlm_peek.peek_litertlm_file(litertlm_path, None, sys.stdout)
   except Exception as exc:
     print(f"WARNING: litertlm_peek inspection skipped/failed: {exc}")
 
@@ -468,9 +521,11 @@ def _run_smoke_test(litertlm_path: str) -> None:
     import litert_lm
 
     print("=== Running LiteRT-LM CPU inference smoke test ===")
-    with litert_lm.Engine(litertlm_path, backend=litert_lm.Backend.CPU) as engine:
+    backend_cls = litert_lm.Backend.CPU
+    backend = backend_cls() if callable(backend_cls) else backend_cls
+    with litert_lm.Engine(litertlm_path, backend=backend) as engine:
       with engine.create_conversation() as conv:
-        reply = str(conv.send_message("Reply with only the word READY.", max_output_tokens=16)).strip()
+        reply = str(conv.send_message("Reply with only the word READY.", max_output_tokens=64)).strip()
         print(f"Smoke response: {reply!r}")
   except ImportError:
     print("`litert_lm` package not installed; skipping runtime prompt test.")
@@ -489,6 +544,7 @@ def _upload_to_hf(output_dir: str, target_repo: str, private: bool) -> str:
       repo_id=target_repo,
       repo_type="model",
       commit_message="Upload Android .litertlm conversion of Moon-Beam-8B-A1B",
+      ignore_patterns=["*.xnnpack_cache"],
   )
   return f"https://huggingface.co/{target_repo}"
 
@@ -551,6 +607,8 @@ def run_export(args: argparse.Namespace) -> int:
   if not getattr(tokenizer, "chat_template", None) and os.path.exists(jinja_path):
     with open(jinja_path, "r", encoding="utf-8") as f:
       tokenizer.chat_template = f.read()
+  if getattr(tokenizer, "chat_template", None):
+    tokenizer.chat_template = _normalize_jinja_for_litert_lm(tokenizer.chat_template)
 
   weights_loader = None
   if use_v2:
@@ -637,6 +695,23 @@ def run_export(args: argparse.Namespace) -> int:
     exported_artifacts = export_lib.export_tokenizer(
         source_artifacts, export_config, exported_artifacts
     )
+    import litert_lm_builder as _litertlm_pkg
+    if not hasattr(_litertlm_pkg, "TfLiteModelType"):
+      from litert_lm_builder.runtime.proto import llm_metadata_pb2 as _llm_meta_pb2
+
+      class _TfLiteModelTypeCompat:
+        PREFILL_DECODE = _llm_meta_pb2.LlmMetadata.TF_LITE_PREFILL_DECODE
+        EMBEDDER = _llm_meta_pb2.LlmMetadata.TF_LITE_EMBEDDER
+        PER_LAYER_EMBEDDER = _llm_meta_pb2.LlmMetadata.TF_LITE_PER_LAYER_EMBEDDER
+        AUX = _llm_meta_pb2.LlmMetadata.TF_LITE_AUX
+        AUDIO_ENCODER_HW = _llm_meta_pb2.LlmMetadata.TF_LITE_AUDIO_ENCODER_HW
+        END_OF_AUDIO = _llm_meta_pb2.LlmMetadata.TF_LITE_END_OF_AUDIO
+        VISION_ADAPTER = _llm_meta_pb2.LlmMetadata.TF_LITE_VISION_ADAPTER
+        VISION_ENCODER = _llm_meta_pb2.LlmMetadata.TF_LITE_VISION_ENCODER
+        AUDIO_ADAPTER = _llm_meta_pb2.LlmMetadata.TF_LITE_AUDIO_ADAPTER
+        END_OF_VISION = _llm_meta_pb2.LlmMetadata.TF_LITE_END_OF_VISION
+
+      _litertlm_pkg.TfLiteModelType = _TfLiteModelTypeCompat
     exported_artifacts = litert_lm_builder.package_model(
         source_artifacts, export_config, exported_artifacts
     )

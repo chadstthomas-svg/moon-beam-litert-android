@@ -397,6 +397,23 @@ class BailingStaticMLP(nn.Module):
     return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+def _static_topk(x: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
+  """Select top-k values and indices along the last dim via iterative argmax+mask (avoids STABLEHLO_SORT)."""
+  n = x.shape[-1]
+  ids = torch.arange(n, dtype=torch.int64, device=x.device).view(*([1] * (x.ndim - 1)), n)
+  work = x
+  neg_inf = x.new_full((), -1e9)
+  vals: List[torch.Tensor] = []
+  idxs: List[torch.Tensor] = []
+  for _ in range(k):
+    idx = torch.argmax(work, dim=-1, keepdim=True)
+    val = torch.gather(work, dim=-1, index=idx)
+    vals.append(val)
+    idxs.append(idx)
+    work = torch.where(ids == idx, neg_inf, work)
+  return torch.cat(vals, dim=-1), torch.cat(idxs, dim=-1)
+
+
 class BailingStaticGate(nn.Module):
   """Static, scatter-free top-k group-limited sigmoid router."""
 
@@ -426,12 +443,11 @@ class BailingStaticGate(nn.Module):
     num_tokens = x_flat.shape[0]
     experts_per_group = self.num_experts // self.n_group
 
-    group_scores = (
-        scores_for_routing.view(num_tokens, self.n_group, experts_per_group)
-        .topk(2, dim=-1)[0]
-        .sum(dim=-1)
+    top2_vals, _ = _static_topk(
+        scores_for_routing.view(num_tokens, self.n_group, experts_per_group), 2
     )
-    _, group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)
+    group_scores = top2_vals.sum(dim=-1)
+    _, group_idx = _static_topk(group_scores, self.topk_group)
 
     # Pure comparison instead of in-place `scatter_` so `torch.export` + TFLite stay clean.
     group_mask = (group_idx.unsqueeze(-1) == self.group_ids.view(1, 1, -1)).any(dim=1)
@@ -445,7 +461,7 @@ class BailingStaticGate(nn.Module):
         scores_for_routing,
         scores_for_routing.new_full((), -1e9),
     )
-    _, topk_idx = torch.topk(masked_scores, k=self.top_k, dim=-1)
+    _, topk_idx = _static_topk(masked_scores, self.top_k)
 
     gathered = torch.gather(scores, dim=1, index=topk_idx)
     if self.top_k > 1:
