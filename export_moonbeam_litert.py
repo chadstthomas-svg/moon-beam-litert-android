@@ -456,10 +456,11 @@ engine.close()
 
 def _normalize_jinja_for_litert_lm(tmpl: str) -> str:
   """Normalize Bailing V3 Jinja template so litert_lm list-typed content blocks work."""
-  if "_sys0" in tmpl or "message.content is sequence" in tmpl:
-    return tmpl
-  s = tmpl.replace("messages[0].content", "_sys0")
-  s = s.replace("messages[0].role == 'system'", "(messages and messages[0].role == 'system')")
+  system_marker = "{#- ==================== system message ==================== -#}\n"
+  if system_marker not in tmpl:
+    raise ValueError(
+        "Cannot normalize Bailing V3 chat template: system message marker is missing"
+    )
   sys_block = (
       "{%- if messages and messages[0].role == 'system' -%}\n"
       "    {%- if messages[0].content is string -%}\n"
@@ -476,11 +477,12 @@ def _normalize_jinja_for_litert_lm(tmpl: str) -> str:
       "    {%- set _sys0 = '' -%}\n"
       "{%- endif -%}"
   )
-  s = s.replace(
-      "{#- ==================== system message ==================== -#}\n",
-      "{#- ==================== system message ==================== -#}\n" + sys_block + "\n",
-      1,
-  )
+  # On repeat exports, preserve the original lookups inside the generated block.
+  s = tmpl
+  if system_marker + sys_block not in tmpl:
+    s = s.replace("messages[0].content", "_sys0")
+    s = s.replace("messages[0].role == 'system'", "(messages and messages[0].role == 'system')")
+    s = s.replace(system_marker, system_marker + sys_block + "\n", 1)
   old_content = (
       "    {%- if message.content is string %}\n"
       "        {%- set content = message.content %}\n"
